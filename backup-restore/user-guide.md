@@ -29,7 +29,9 @@ Resources are selected for restore using Kubernetes labels
 Labels are applied automatically:
 
 - **OpenStackBackupConfig controller** labels CR instances and user-provided
-  Secrets, ConfigMaps, and NADs
+  Secrets, ConfigMaps, NADs, NetworkPolicies, and MultiNetworkPolicies (only if
+  the MultiNetworkPolicy CRD is installed). Operator default NetworkPolicies have
+  ownerReferences, are not restored, and are recreated by the operators
 - **Operators** label PVCs, CA cert secrets, custom Issuers, and RabbitMQ
   credentials at creation time
 
@@ -59,6 +61,10 @@ cluster — Velero discovers existing backups from the object storage.
 4. **VolumeSnapshotClass** with Velero label (`velero.io/csi-volumesnapshot-class=true`)
 5. **GaleraBackup CRs** configured for each Galera database instance
 6. **OpenStack deployed** and healthy in the `openstack` namespace
+7. **MultiNetworkPolicy enabled on the target cluster** (only if the source
+   cluster uses custom `MultiNetworkPolicy` objects): set
+   `spec.useMultiNetworkPolicy: true` on `network.operator.openshift.io/cluster`
+   before the restore, otherwise Velero cannot restore them
 
 ### Verify Prerequisites
 
@@ -78,6 +84,7 @@ oc get openstackbackupconfig -n openstack
 # Labeled resources
 echo "Secrets:    $(oc get secret -n openstack -l backup.openstack.org/restore=true --no-headers | wc -l)"
 echo "ConfigMaps: $(oc get configmap -n openstack -l backup.openstack.org/restore=true --no-headers | wc -l)"
+echo "NetPols:    $(oc get networkpolicy -n openstack -l backup.openstack.org/restore=true --no-headers | wc -l)"
 echo "PVCs:       $(oc get pvc -n openstack -l backup.openstack.org/backup=true --no-headers | wc -l)"
 ```
 
@@ -484,7 +491,7 @@ oc wait --for=jsonpath='{.status.phase}'=Completed \
   restore/openstack-restore-00-pvcs-${RESTORE_SUFFIX} -n openshift-adp --timeout=15m
 ```
 
-### Step 2: Restore Secrets, ConfigMaps, NADs
+### Step 2: Restore Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies
 
 ```bash
 cat <<EOF | oc apply -f -
@@ -1060,7 +1067,7 @@ oc exec -t openstackclient -n openstack -- openstack compute service list
 # Verify network agents are up
 oc exec -t openstackclient -n openstack -- openstack network agent list
 
-# All resources labeled for restore (Secrets, ConfigMaps, NADs, CRs — everything)
+# All resources labeled for restore (Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies, CRs — everything)
 oc get $(oc api-resources --verbs=list -o name | paste -sd, -) \
   -l backup.openstack.org/restore=true -n openstack 2>/dev/null
 ```

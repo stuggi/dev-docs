@@ -79,7 +79,7 @@ Replace the Velero object storage backup of resources with a backup controller t
 │         │                                                     │
 │         ├──> Applies resources in order:                     │
 │         │    order-00.yaml → PVC references (if needed)      │
-│         │    order-10.yaml → Secrets, ConfigMaps, NADs       │
+│         │    order-10.yaml → Secrets, CMs, NADs, NetPols     │
 │         │    order-20.yaml → Infrastructure CRs              │
 │         │    order-30.yaml → ControlPlane CR                 │
 │         │                    (adds deployment-stage)          │

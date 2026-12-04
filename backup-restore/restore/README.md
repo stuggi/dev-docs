@@ -14,7 +14,7 @@ before starting the next.
 |-------|-----------|-------|
 | - | ConfigMap | **Prerequisite:** resource modifier rules for all restores |
 | 00 | PVCs (Glance images, GaleraBackup) | Storage foundation, restored from CSI snapshots |
-| 10 | Secrets, ConfigMaps, NADs | User-provided resources without ownerRefs |
+| 10 | Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies | User-provided resources without ownerRefs (MultiNetworkPolicies require `useMultiNetworkPolicy: true` on the target cluster) |
 | 20 | OpenStackVersion, OpenStackBackupConfig, Issuers, NetConfig, Topology, BGPConfiguration, DNSData, InstanceHa | Infrastructure base (**InstanceHa restored with `spec.disabled: True`**) |
 | 30 | OpenStackControlPlane, Reservation | **Restored with `deployment-stage: infrastructure-only` annotation** |
 | 40 | GaleraBackup, IPSet, DataPlaneService | Backup config, IP sets, custom DataPlane services |
@@ -31,6 +31,11 @@ before starting the next.
   object storage (S3/MinIO) used during backup
 - CSI snapshot capability for PVC restores
 - Target namespace exists (or will be created during restore)
+- If the source cluster uses `MultiNetworkPolicy`, enable it on the target cluster
+  before the Order 10 restore (`oc patch network.operator.openshift.io cluster --type=merge
+  -p '{"spec":{"useMultiNetworkPolicy":true}}'`), otherwise the
+  `multi-networkpolicies.k8s.cni.cncf.io` CRD is missing and Velero cannot restore
+  the custom MultiNetworkPolicies
 
 ### Velero Version
 

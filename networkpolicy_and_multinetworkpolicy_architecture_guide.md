@@ -153,7 +153,7 @@ Under the **Full Backup, Selective Restore** model, OADP backs up the entire `op
 
 ### Policy Backup & Restore Matrix
 
-The matrix describes the behavior once the `OpenStackBackupConfig` change in [Required Controller & DR Operational Integration](#required-controller--dr-operational-integration) is implemented. Until then, custom `NetworkPolicy` and `MultiNetworkPolicy` objects are not labeled for restore and must be re-applied manually after a DR restore; otherwise the intended (secondary-)network isolation is lost.
+Custom `NetworkPolicy` and `MultiNetworkPolicy` objects are labeled for restore by `OpenStackBackupConfig` (see [Controller & DR Operational Integration](#controller--dr-operational-integration)). Labeling can be turned off per type with `spec.networkPolicies.labeling: disabled` / `spec.multiNetworkPolicies.labeling: disabled`; in that case custom policies must be re-applied manually after a DR restore, otherwise the intended (secondary-)network isolation is lost.
 
 | Resource | `ownerReferences` | Restored by OADP? | Restore Mechanism |
 | :--- | :--- | :--- | :--- |
@@ -161,8 +161,8 @@ The matrix describes the behavior once the `OpenStackBackupConfig` change in [Re
 | **User Custom `NetworkPolicy`** | No | **Yes** (`restore-order: "10"`) | Labeled automatically by `OpenStackBackupConfig` and restored in Order 10 (Foundation) before control-plane services start. |
 | **User Custom `MultiNetworkPolicy`** | No | **Yes** (`restore-order: "10"`) | Labeled automatically by `OpenStackBackupConfig` (when CRD is present) and restored in Order 10 alongside `NetworkAttachmentDefinitions`. |
 
-### Required Controller & DR Operational Integration
+### Controller & DR Operational Integration
 
-1. **Extend `OpenStackBackupConfig` Spec & Reconciler (proposed):** Add `NetworkPolicies` and `MultiNetworkPolicies` fields of type `ResourceBackupConfig` (default `labeling: enabled`) to `OpenStackBackupConfigSpec`, alongside the existing `Secrets`, `ConfigMaps`, and `NetworkAttachmentDefinitions` fields. Reconcile both resource types in `openstackbackupconfig_controller.go` through the same `shouldLabelResource` path used for NADs, which labels only objects **without `ownerReferences`** with `restore: "true"` and the configured restore order (default `DefaultRestoreOrder`, `"10"`).
-2. **Guard `MultiNetworkPolicy` Watch & Listing with API Discovery:** Check whether `multi-networkpolicies.k8s.cni.cncf.io` is registered (or handle `meta.IsNoMatchError`) in `OpenStackBackupConfig` so clusters without `useMultiNetworkPolicy: true` do not fail backup labeling reconciliation.
+1. **`OpenStackBackupConfig` Spec & Reconciler:** `OpenStackBackupConfigSpec` has `networkPolicies` and `multiNetworkPolicies` fields of type `ResourceBackupConfig` (default `labeling: enabled`), alongside `secrets`, `configMaps`, and `networkAttachmentDefinitions`. Both resource types are reconciled in `openstackbackupconfig_controller.go` through the same `shouldLabelResource` path used for NADs, which labels only objects **without `ownerReferences`** with `restore: "true"` and the configured restore order (default `DefaultRestoreOrder`, `"10"`). Counts are reported in `status.labeledResources` (`NETPOLS` / `MULTINETPOLS` columns of `oc get openstackbackupconfig`) and the `NetworkPoliciesReady` / `MultiNetworkPoliciesReady` conditions.
+2. **Optional `MultiNetworkPolicy` CRD:** The controller checks for the CRD (cached) before listing and also tolerates `meta.IsNoMatchError`, so clusters without `useMultiNetworkPolicy: true` do not fail backup labeling; `MultiNetworkPoliciesReady` is True with `MultiNetworkPolicy CRD not installed, skipped`. The watch is only added if the CRD exists at operator start; if MultiNetworkPolicy is enabled later, new objects are labeled on the next reconcile, or promptly after an operator restart.
 3. **Target DR Cluster Prerequisite:** Before running OADP Restore Order 10 on a fresh DR cluster that uses secondary network policies, ensure `spec.useMultiNetworkPolicy: true` is enabled on `network.operator.openshift.io/cluster` so Velero can restore `MultiNetworkPolicy` objects cleanly.

@@ -20,7 +20,7 @@ baremetal-provisioned environments:
 2. **Resources backup** — everything except PVCs
    - Backs up all resources in the namespace
    - Excludes PVCs (backed up separately)
-   - Includes: CRs, Secrets, ConfigMaps, NADs, etc.
+   - Includes: CRs, Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies, etc.
 
 3. **BMH backup** (optional) — BaremetalHosts in a separate namespace
    - Only needed when Metal3 BaremetalHosts are in a different namespace

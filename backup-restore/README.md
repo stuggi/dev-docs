@@ -3,7 +3,8 @@
 This directory contains the OADP-based backup and restore implementation for
 OpenStack on OpenShift. It uses CRD labels for dynamic discovery of OpenStack
 CR types, and the OpenStackBackupConfig controller to label both CR instances
-and other resource types (Secrets, ConfigMaps, NADs) for restore
+and other resource types (Secrets, ConfigMaps, NADs, NetworkPolicies,
+MultiNetworkPolicies) for restore
 filtering. OADP/Velero handles PVC snapshots and resource backup, with Ansible
 playbooks for orchestration.
 
@@ -122,7 +123,7 @@ versions, see [`restore/README.md`](restore/README.md) for workarounds.
 
 | Component | Backed Up | NOT Backed Up |
 |-----------|-----------|---------------|
-| ControlPlane | OpenStackControlPlane, OpenStackVersion, NADs, Secrets, ConfigMaps, GaleraBackup, Topology, BGPConfiguration, DNSData, InstanceHa, Database contents (Galera dumps), PVCs (Glance, GaleraBackup), RabbitMQ default-user credentials (labeled by infra-operator) | Individual service CRs (recreated by controller), MariaDBDatabase/Account (recreated by operators), Certificate CRs (recreated by operators), Running pods, OVN database contents, RabbitMQ queue data (fresh cluster) |
+| ControlPlane | OpenStackControlPlane, OpenStackVersion, NADs, Secrets, ConfigMaps, user NetworkPolicies/MultiNetworkPolicies, GaleraBackup, Topology, BGPConfiguration, DNSData, InstanceHa, Database contents (Galera dumps), PVCs (Glance, GaleraBackup), RabbitMQ default-user credentials (labeled by infra-operator) | Individual service CRs (recreated by controller), MariaDBDatabase/Account (recreated by operators), Certificate CRs (recreated by operators), Operator default NetworkPolicies (recreated by operators), Running pods, OVN database contents, RabbitMQ queue data (fresh cluster) |
 | DataPlane | NetConfig, OpenStackDataPlaneNodeSet, OpenStackDataPlaneService, Reservation, IPSet, OpenStackDataPlaneDeployment (backed up but not restored, to avoid triggering new deployments) | — |
 | Baremetal (optional) | Metal3 BaremetalHosts (in BMH namespace), OpenStackBaremetalSet, OpenStackProvisionServer, associated Secrets and ConfigMaps | — |
 
@@ -141,7 +142,7 @@ for the full table.
 | Order | Resources | Notes |
 |-------|-----------|-------|
 | 00 | PVCs | Storage foundation (CSI snapshots) |
-| 10 | Secrets, ConfigMaps, NADs | User-provided resources |
+| 10 | Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies | User-provided resources |
 | 20 | OpenStackVersion, Issuers, NetConfig, Topology, etc. | Infrastructure base |
 | 30 | OpenStackControlPlane | With `deployment-stage: infrastructure-only` |
 | 40 | GaleraBackup, IPSet, DataPlaneService | Backup config and IP sets |

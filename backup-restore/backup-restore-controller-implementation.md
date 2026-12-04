@@ -15,7 +15,7 @@ All repositories use a `backup_restore` branch for this work.
 
 **Implementation Flow:**
 1. **CRD labels** declare which types participate in backup/restore
-2. **OpenStackBackupConfig controller** labels CR instances and user-provided resources (Secrets, ConfigMaps, NADs)
+2. **OpenStackBackupConfig controller** labels CR instances and user-provided resources (Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies)
 3. **Operators** label managed resources they create (PVCs, database password secrets)
 4. **OADP** backs up all resources, restores selectively using `backup.openstack.org/restore` labels
 
@@ -24,7 +24,7 @@ All repositories use a `backup_restore` branch for this work.
 | Mechanism | What it labels | How |
 |-----------|---------------|-----|
 | **CRD labels** (kubebuilder annotations) | CRD metadata | Declared in Go type definitions, applied at CRD install |
-| **OpenStackBackupConfig controller** | CR instances + user-provided resources | Reconciliation loop labels Secrets, ConfigMaps, NADs (without ownerReferences) and CR instances (based on CRD label cache) |
+| **OpenStackBackupConfig controller** | CR instances + user-provided resources | Reconciliation loop labels Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies (without ownerReferences) and CR instances (based on CRD label cache) |
 
 ## General Implementation Rules
 
@@ -87,7 +87,7 @@ package backup
 const (
     // Restore order constants (gaps of 10 allow insertion)
     RestoreOrder00 = "00" // Storage foundation - PVCs
-    RestoreOrder10 = "10" // Foundation - NADs, Secrets, ConfigMaps
+    RestoreOrder10 = "10" // Foundation - NADs, Secrets, ConfigMaps, NetworkPolicies, MultiNetworkPolicies
     RestoreOrder20 = "20" // Infrastructure - Issuers, NetConfig, Topology, BGPConfiguration, DNSData, OpenStackVersion, OpenStackBackupConfig
     RestoreOrder30 = "30" // CtlPlane + networking - OpenStackControlPlane, Reservation
     RestoreOrder40 = "40" // Backup config, IP sets, DataPlane services - GaleraBackup, IPSet, DataPlaneService
@@ -224,37 +224,49 @@ type OpenStackBackupConfigSpec struct {
     DefaultRestoreOrder string `json:"defaultRestoreOrder,omitempty"`
 
     // Secrets configuration for backup labeling
-    // Defaults: Excludes service-cert and osdp-service labeled secrets
-    // +kubebuilder:default={enabled:true,excludeLabelKeys:{"service-cert","osdp-service"}}
-    Secrets ResourceBackupConfig `json:"secrets,omitempty"`
+    // +kubebuilder:default={labeling:enabled}
+    Secrets ResourceBackupConfig `json:"secrets"`
 
     // ConfigMaps configuration for backup labeling
     // Defaults: Excludes kube-root-ca.crt and openshift-service-ca.crt
-    // +kubebuilder:default={enabled:true,excludeNames:{"kube-root-ca.crt","openshift-service-ca.crt"}}
-    ConfigMaps ResourceBackupConfig `json:"configMaps,omitempty"`
+    // +kubebuilder:default={labeling:enabled,excludeNames:{"kube-root-ca.crt","openshift-service-ca.crt"}}
+    ConfigMaps ResourceBackupConfig `json:"configMaps"`
 
     // NetworkAttachmentDefinitions configuration for backup labeling
-    // +kubebuilder:default={enabled:true}
-    NetworkAttachmentDefinitions ResourceBackupConfig `json:"networkAttachmentDefinitions,omitempty"`
+    // +kubebuilder:default={labeling:enabled}
+    NetworkAttachmentDefinitions ResourceBackupConfig `json:"networkAttachmentDefinitions"`
+
+    // NetworkPolicies configuration for backup labeling
+    // Operator default NetworkPolicies have ownerReferences and are skipped.
+    // +kubebuilder:default={labeling:enabled}
+    NetworkPolicies ResourceBackupConfig `json:"networkPolicies"`
+
+    // MultiNetworkPolicies configuration for backup labeling
+    // Only used when the MultiNetworkPolicy CRD (multi-networkpolicies.k8s.cni.cncf.io) is installed.
+    // +kubebuilder:default={labeling:enabled}
+    MultiNetworkPolicies ResourceBackupConfig `json:"multiNetworkPolicies"`
 }
 
 // ResourceBackupConfig defines backup labeling rules for a resource type
 type ResourceBackupConfig struct {
-    Enabled              bool              `json:"enabled,omitempty"`
-    ExcludeLabelKeys     []string          `json:"excludeLabelKeys,omitempty"`
-    ExcludeNames         []string          `json:"excludeNames,omitempty"`
-    IncludeLabelSelector map[string]string `json:"includeLabelSelector,omitempty"`
+    Labeling             *BackupLabelingPolicy `json:"labeling,omitempty"` // enabled | disabled, nil = enabled
+    RestoreOrder         string                `json:"restoreOrder,omitempty"`
+    ExcludeLabelKeys     []string              `json:"excludeLabelKeys,omitempty"`
+    ExcludeNames         []string              `json:"excludeNames,omitempty"`
+    IncludeLabelSelector map[string]string     `json:"includeLabelSelector,omitempty"`
 }
 ```
 
 ### Controller Logic
 
-The controller (`internal/controller/backup/openstackbackupconfig_controller.go`) does four things on each reconciliation:
+The controller (`internal/controller/backup/openstackbackupconfig_controller.go`) does the following on each reconciliation:
 
 1. **Label Secrets** - Lists all Secrets in the target namespace, labels user-provided ones (no ownerReferences) with restore order 10
 2. **Label ConfigMaps** - Same for ConfigMaps
 3. **Label NADs** - Same for NetworkAttachmentDefinitions
-4. **Label CR Instances** - Builds a CRD label cache, iterates all CRDs with `backup-restore=true`, lists instances, labels them with the order/category from the CRD
+4. **Label NetworkPolicies** - Same for NetworkPolicies. Operator default policies are created with an ownerReference (lib-common `networkpolicy` helper) and are therefore skipped; they are recreated when the restored parent CRs reconcile
+5. **Label MultiNetworkPolicies** - Same for MultiNetworkPolicies (`k8s.cni.cncf.io/v1beta1`, handled as metadata-only objects). The CRD only exists if the cluster admin enabled `useMultiNetworkPolicy: true`; if the CRD is not found (checked via the cached client before listing, to avoid an API discovery on every reconcile) the step is skipped and the `MultiNetworkPoliciesReady` condition is set to True with `MultiNetworkPolicy CRD not installed, skipped`
+6. **Label CR Instances** - Builds a CRD label cache, iterates all CRDs with `backup-restore=true`, lists instances, labels them with the order/category from the CRD
 
 **Resource filtering:**
 - Only resources without ownerReferences are labeled (user-provided)
@@ -263,7 +275,8 @@ The controller (`internal/controller/backup/openstackbackupconfig_controller.go`
 - Resources already labeled with correct values are skipped (idempotent)
 
 **Watch triggers:**
-- The controller watches Secrets, ConfigMaps, and NADs - when any are created/updated, it reconciles
+- The controller watches Secrets, ConfigMaps, NADs, and NetworkPolicies - when any are created/updated, it reconciles
+- MultiNetworkPolicies are only watched if the CRD exists at operator start. If MultiNetworkPolicy is enabled later, new MultiNetworkPolicies are labeled on the next reconcile (or after an operator restart, which adds the watch)
 - This ensures newly created user resources are labeled promptly
 
 ### Example OpenStackBackupConfig CR
@@ -277,23 +290,27 @@ metadata:
 spec:
   defaultRestoreOrder: "10"
   secrets:
-    enabled: true
+    labeling: enabled
     excludeLabelKeys:
     - service-cert
     - osdp-service
   configMaps:
-    enabled: true
+    labeling: enabled
     excludeNames:
     - kube-root-ca.crt
     - openshift-service-ca.crt
   networkAttachmentDefinitions:
-    enabled: true
+    labeling: enabled
+  networkPolicies:
+    labeling: enabled
+  multiNetworkPolicies:
+    labeling: enabled
 ```
 
 ### RBAC
 
 The controller requires permissions to:
-- Get/list/watch/update/patch Secrets, ConfigMaps, NADs
+- Get/list/watch/update/patch Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies (RBAC for a not-installed CRD is harmless)
 - Get/list/watch CRDs (for building the label cache)
 - Get/list/watch/update/patch resources across all `*.openstack.org` API groups (for labeling CR instances)
 
@@ -357,7 +374,7 @@ We use two separate OADP backups:
 | Order | Resources | Restore Method | Notes |
 |-------|-----------|----------------|-------|
 | 00 | PVCs | OADP Restore CR | Storage foundation, CSI snapshots |
-| 10 | Secrets, ConfigMaps, NADs | OADP Restore CR | User-provided resources |
+| 10 | Secrets, ConfigMaps, NADs, NetworkPolicies, MultiNetworkPolicies | OADP Restore CR | User-provided resources |
 | 20 | OpenStackVersion, OpenStackBackupConfig, Issuers, NetConfig, Topology, BGPConfiguration, DNSData, InstanceHa | OADP Restore CR | Infrastructure base (InstanceHa restored with `spec.disabled: True`) |
 | 30 | OpenStackControlPlane, Reservation | OADP Restore CR | With `deployment-stage: infrastructure-only` annotation |
 | 40 | GaleraBackup, IPSet, DataPlaneService | OADP Restore CR | Backup config, IP sets, custom DataPlane services |
