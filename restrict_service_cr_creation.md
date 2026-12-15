@@ -188,12 +188,13 @@ init controller from `bindata/operator/` on every reconcile (the same way the
 webhook definitions are). The rule:
 
 > A resource of an openstack-k8s-operators API group may be created, or have its
-> `.spec` changed, only by a trusted requester: a service account of the
-> operator namespace, a user who holds the trusted requester permission (next
-> section) in the namespace, or a user who may `use` the `privileged` SCC in that
-> namespace. The one exception is the `OpenStack` CR of the init controller,
-> which is only guarded when it is created (see "Why the `OpenStack` CR is
-> guarded on create only").
+> `.spec` changed, only by a trusted requester: a requester who holds the trusted
+> requester permission (next section) in the namespace (granted to the operator
+> controller-manager ServiceAccounts through their ClusterRoles, to
+> `cluster-admin` via wildcard, and to users bound to the trusted requester role),
+> or a requester who may `use` the `privileged` SCC in that namespace. The one
+> exception is the `OpenStack` CR of the init controller, which is only guarded
+> when it is created (see "Why the `OpenStack` CR is guarded on create only").
 
 ```yaml
 matchConstraints:
@@ -221,8 +222,6 @@ variables:
   expression: "has(object.metadata.namespace) ? object.metadata.namespace : ''"
 validations:
 - expression: >-
-    (request.userInfo.username.startsWith('system:serviceaccount:<operator ns>:') &&
-     request.userInfo.username.endsWith('-operator-controller-manager')) ||
     authorizer.group('operator.openstack.org').resource('trusted-requesters')
       .namespace(variables.ns).check('create').allowed() ||
     authorizer.group('security.openshift.io').resource('securitycontextconstraints')
@@ -234,15 +233,16 @@ validations:
   new API group is guarded by default and nobody has to remember to add it.
   `resources: ['*']` covers every kind of a group, including sub-CRs and kinds
   added later.
-* The operator service accounts all live in the operator namespace
-  (`openstack-operators`), including the ones the service operators use to create
-  their child CRs. They are named `<name>-operator-controller-manager`
-  (`openstack-operator-controller-manager` for openstack-operator), so the
-  policy requires both the namespace prefix and that suffix. A prefix alone would
-  also trust `default`, `builder`, `deployer` and every other account of the
-  namespace, whose tokens are easy to get (a pod's mounted token, for example).
-  The init controller's own account (`openstack-operator-controller-init`)
-  creates no guarded CR and is deliberately not trusted.
+* The operator controller-manager ServiceAccounts (`openstack-operator-controller-manager`
+  and the synced `<name>-operator-controller-manager` sub-operators) pass the
+  policy through RBAC rather than username pattern matching: `config/rbac/role.yaml`
+  and every synced `config/operator/bundle-rbac/*-manager-role.yaml` (updated by
+  `hack/gen-cr-guard.sh`, with no changes in the service operator repos) grant
+  `create` on `operator.openstack.org/trusted-requesters`. Unbound accounts in
+  the operator namespace (`default`, `builder`, `deployer`, arbitrary SAs, and the
+  init controller's own `openstack-operator-controller-init`) do not hold this
+  permission and are rejected. Every trusted identity is uniformly auditable
+  with `oc auth can-i create trusted-requesters.operator.openstack.org`.
 * `authorizer` asks the API server whether the requester holds a permission. The
   privileged SCC check follows the rule Kubernetes uses to stop RBAC escalation:
   you can only hand out what you hold. Cluster admins pass, users with `edit`
@@ -261,19 +261,22 @@ generated `trusted-requester`), with two kinds of rules:
   resources of the same API groups the policy guards.
 
 The role is generated into `config/rbac` next to the per CRD admin, editor and
-viewer roles, so a kustomize install creates it. OLM does not: the CSV install
-strategy only creates the permissions bound to the operator's own
-ServiceAccount, and OLM ignores the other manifests in the bundle. On an OLM
-install a cluster admin applies the ClusterRole once (see Creating and granting
-the role below). The operator service account never creates it and needs neither
-`escalate` nor the permissions it grants. It must not carry the OLM aggregation
-labels, or it would flow into the default `admin` and `edit` roles again. Its
-rules cover the same groups as the policy, so `hack/sync-bindata.sh` generates
-the file into `config/rbac` from the CRDs in `bindata/crds`, the same step that
-generates the policy's group list. The policy and its binding stay in
-`bindata/operator/`, applied by the init controller, because they need the
-operator namespace at render time. The policy only asks the API server about the
-permission, so it does not matter who created the role.
+viewer roles, and `config/operator/kustomization.yaml` includes `config/rbac`,
+so kustomize and fresh OLM bundle installs ship it (`operator-sdk generate bundle`
+emits `openstack-operator-trusted-requester` as a standalone ClusterRole manifest
+in `bundle/manifests/`). Because it is an unbound standalone bundle object (not
+part of the CSV install strategy), OLM does not reconcile it on upgrade: if a
+later release adds a new API group, a cluster admin must re-apply the updated
+role so users bound to it gain RBAC on the new group. The operator service
+account never creates it and needs neither `escalate` nor the permissions it
+grants. It must not carry the OLM aggregation labels, or it would flow into the
+default `admin` and `edit` roles again. Its rules cover the same groups as the
+policy, so `hack/sync-bindata.sh` generates the file into `config/rbac` from the
+CRDs in `bindata/crds`, the same step that generates the policy's group list.
+The policy and its binding stay in `bindata/operator/`, applied by the init
+controller, because the binding's `validationActions` are rendered from
+`spec.crCreationPolicy` at reconcile time. The policy only asks the API server
+about the permission, so it does not matter who created the role.
 
 An admin binds it with an ordinary RoleBinding, in the namespace that holds the
 control plane, to a user, group or service account (CI, for example). Binding
@@ -292,13 +295,14 @@ should be avoided.
   a holder can create a ctlplane that mints privileged service accounts. It
   must only be given to people trusted with node access.
 
-#### Creating and granting the role
+#### Granting the role
 
-A kustomize install creates `openstack-operator-trusted-requester` from
-`config/rbac/trusted_requester_role.yaml`. OLM does not install it, so on an OLM
-install (RHOSO) a cluster admin applies it once. This is the full role; it
-deliberately has no OLM aggregation labels (`admin`, `edit`, `view`), or it
-would flow into the default roles again:
+Both kustomize and fresh OLM bundle installs ship the
+`openstack-operator-trusted-requester` ClusterRole from
+`config/rbac/trusted_requester_role.yaml` (on OLM upgrades that add a new API
+group, re-apply the role because OLM does not reconcile standalone bundle
+objects). It deliberately has no OLM aggregation labels (`admin`, `edit`,
+`view`), or it would flow into the default roles again:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -359,15 +363,8 @@ rules:
   - delete
 ```
 
-Save it to a file and apply it once as cluster admin:
-
-```bash
-oc apply -f trusted-requester.yaml
-```
-
 The group list is generated from the CRDs in `bindata/crds`, so regenerate the
-role there when the set of operators changes instead of editing it by hand;
-a missing group leaves that CR unguarded.
+role there when the set of operators changes instead of editing it by hand.
 
 An admin gives someone the role with a RoleBinding in the namespace where that
 person manages the CRs (normally the control plane namespace, `openstack` here).
@@ -569,11 +566,17 @@ question for each new CR.
   the policy; the policy only restricts who creates the CRs.
 * `ValidatingAdmissionPolicy` is stable from Kubernetes 1.30 (OCP 4.17). The
   oldest supported OCP release must be checked for each branch.
-* The init controller needs RBAC to get, list, watch, create, update and delete
-  `validatingadmissionpolicies` and `validatingadmissionpolicybindings` (the
-  watch and the `off` mode need the last three). The trusted requester ClusterRole
-  is not applied by the operator: a kustomize install ships it, on OLM installs a
-  cluster admin applies it (see Trusted requester role).
+* Only the init controller (`config/operator/rbac/role.yaml`, not
+  `openstack-operator-controller-manager` in `config/rbac/role.yaml`) gets RBAC
+  to get, list, watch, create, update and delete `validatingadmissionpolicies`
+  and `validatingadmissionpolicybindings` (the watch and the `off` mode need the
+  last three). Both `openstack-operator-controller-manager` and all synced
+  sub-operator ServiceAccounts are passed via `--extra-service-accounts` in
+  `make bundle` so OLM folds their `clusterPermissions` (including
+  `trusted-requesters`) into the CSV install strategy and reconciles them on
+  upgrade. The trusted requester ClusterRole is shipped by kustomize and fresh
+  OLM bundle installs, but is a standalone bundle object and not refreshed by
+  OLM on upgrade (see Trusted requester role).
 
 ## Alternatives considered
 
@@ -581,6 +584,7 @@ question for each new CR.
 | --- | --- |
 | Check in `lib-common` `ReconcileRbac` | It never sees the requester. |
 | Webhook in every service operator | Webhooks are not enabled in the service operators; it means certificates, webhook configs and wiring in about 20 operators. |
+| Single validating webhook in `openstack-operator` | Avoids touching the service operators and would work on Kubernetes < 1.30 (OCP 4.16), but adds a network hop, a pod availability dependency, and a failure deadlock risk on the admission hot path; VAP is native to the API server and cleaner on Kubernetes 1.30+. |
 | Namespace gate (only allow the control plane namespace) | The ctlplane may live in any namespace. A fixed namespace breaks custom namespaces; deriving the list needs a new watch and has a race for a new ctlplane. |
 | Guard only what is dangerous, with an exempt list or CRD labels | More precise, but needs a list or a label in every owning repo (and its `18-stable` branches) and fails open when a CRD is missed. |
 | A configured trusted group name | Needs an operator setting and says nothing about which namespace; the RBAC check does the same job with a standard RoleBinding. |
@@ -592,8 +596,8 @@ question for each new CR.
 * envtest in `internal/operator/bindata`: apply the real policy to an API server
   and check that a non-admin user is rejected for a CRD of a guarded group, for an
   unnamed sub-CR kind and for a spec change, that an operator-namespace service
-  account and a user allowed to use the privileged SCC pass, and that
-  metadata-only updates are not evaluated.
+  account bound to its generated manager ClusterRole and a user allowed to use
+  the privileged SCC pass, and that metadata-only updates are not evaluated.
 * The same envtest for the trusted requester role: a user with a RoleBinding to
   it in a namespace can create and change the guarded CRs there and not in
   another namespace, and namespace `edit` and `admin` users cannot. The check
@@ -607,22 +611,27 @@ question for each new CR.
   guarded list (for `operator.openstack.org` in the create-only rule), so a top
   level group cannot be left out.
 * Tests that a non-admin user cannot create an `OpenStack` CR while a
-  cluster-admin, a trusted requester and a controller service account can, and
-  that a spec update of an existing `OpenStack` CR is not evaluated by the
-  policy (by design: it is the break-glass), while the same change on a guarded
-  service CR is rejected; that a controller service account of the operator
-  namespace passes while `default` and other accounts of that namespace do not;
-  and that a failing policy apply still applies the other operator manifests.
+  cluster-admin, a trusted requester and a controller service account bound to
+  its real generated manager ClusterRole can, and that a spec update of an
+  existing `OpenStack` CR is not evaluated by the policy (by design: it is the
+  break-glass), while the same change on a guarded service CR is rejected; that
+  an unbound account in the operator namespace (including `default`,
+  `openstack-operator-controller-init`, and an unbound account with the
+  `-operator-controller-manager` suffix) is rejected; and that a failing policy
+  apply still applies the other operator manifests.
 * Tests of the init controller: an `OpenStack` CR outside the operator namespace
   (also one that already has the finalizer, and one with
   `spec.crCreationPolicy: off`) is deleted without its mode being read, the
   policy stays in place, and the instance in the operator namespace is applied;
   the fallback without a known namespace rejects a same-named instance in
   another namespace.
-* A check that the generated policy, role and kustomization match the committed
-  files: the `crd-sync-check` workflow fails on a diff after `make bindata`, and a
-  Go test compares the committed policy with the template and the groups of
-  `bindata/crds`, and asserts `failurePolicy: Fail` and the binding's actions.
+* A check that the generated policy, role, kustomization, and `bundle-rbac`
+  manager roles match the committed files: the `crd-sync-check` workflow fails
+  on a diff after `make bindata`, and a Go test compares the committed policy
+  with the template and the groups of `bindata/crds`, asserts `failurePolicy: Fail`
+  and the binding's actions, verifies that all operator manager ClusterRoles
+  grant `create` on `trusted-requesters`, and verifies that VAP write RBAC is
+  only in `config/operator/rbac/role.yaml`.
 
 ## Risks and open questions
 
@@ -634,8 +643,10 @@ question for each new CR.
   policy.
 * The operator namespace is trusted as described in Scope and assumptions: a
   token, a token Secret, a pod or an impersonation of a controller service
-  account there passes the policy. The suffix match narrows this to the
-  controller accounts but does not remove it.
+  account there passes the policy. Granting `trusted-requesters` via RBAC
+  narrows this to the bound controller accounts (not arbitrary SAs in the
+  namespace) but does not remove the prerequisite that the operator namespace is
+  administrative.
 * Someone with update rights on the `OpenStack` CR in the operator namespace can
   switch the policy off or scale the operators down. An `OpenStack` CR anywhere
   else is deleted by the init controller before it is applied. The policy does not guard
@@ -646,12 +657,17 @@ question for each new CR.
   relies on that namespace being administrative.
 * RBAC minted before the fix in user namespaces is not removed (see Existing
   exposure).
-* The policy and its bindings are cluster scoped, have no owner reference and
-  are not removed when openstack-operator is uninstalled.
+* The policy and its binding are cluster scoped and have no owner reference.
+  Deleting the `OpenStack` CR removes them in `reconcileDelete`, but an OLM
+  uninstall without deleting the `OpenStack` CR first leaves them behind.
 * CI flows (Prow, ci-framework) must create the CRs as cluster-admin or with the
   trusted requester role bound.
-* `make bundle` with the new files and the behavior on a real OpenShift cluster
-  are not verified yet.
+* `make bundle` and `operator-sdk bundle validate` have been verified (emitting
+  `openstack-operator-trusted-requester` into `bundle/manifests/` and folding
+  `trusted-requesters` into CSV `clusterPermissions` for
+  `openstack-operator-controller-manager` and all 20 sub-operator SAs);
+  end-to-end fresh install and OLM upgrade (`frX → main`) verification on a real
+  OpenShift cluster is still pending.
 * The mode field is an API change (see Mode switch), and a default of `enforce`
   on `18-stable` means non-cluster-admins who create or edit these CRs are
   rejected right after the update until an admin sets `warn` or `off` or binds
@@ -662,8 +678,8 @@ question for each new CR.
 
 ## Status
 
-The first version, with a hand maintained list of groups in a static file, is
-https://github.com/openstack-k8s-operators/openstack-operator/pull/2283. The
-generated group list, the generated trusted requester role (applied manually on
-OLM installs) and guarding of all groups described here are being prepared as a
-follow-up to that PR and are not merged yet.
+The implementation is in
+https://github.com/openstack-k8s-operators/openstack-operator/pull/2284
+(superseding the initial hand-maintained prototype in
+https://github.com/openstack-k8s-operators/openstack-operator/pull/2283) and is
+not merged yet.
